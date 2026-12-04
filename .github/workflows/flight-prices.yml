@@ -1,0 +1,136 @@
+name: Daily flight prices and LINE
+
+on:
+  schedule:
+    - cron: '45 23 * * *' # 07:45 Asia/Taipei, following day
+    - cron: '45 11 * * *' # 19:45 Asia/Taipei
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/flight-prices.yml'
+      - 'flight_prices.py'
+      - 'tests/test_flight_prices.py'
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.event_name == 'schedule' && 'daily-flight-price-quota' || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -B -m unittest discover -s tests -v
+
+  report:
+    if: github.event_name == 'schedule' && github.run_attempt == '1'
+    needs: offline-tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Identify today's report and check for an earlier attempt
+        id: slot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}
+        shell: bash
+        run: |
+          slot=$(python3 -B flight_prices.py slot)
+          if [[ -z $slot ]]; then
+            echo "Skipped because the intended Taiwan-time reporting window has passed."
+            exit 0
+          fi
+          declare -A report=()
+          while IFS='=' read -r name value; do
+            report[$name]=$value
+          done <<< "$slot"
+          day=${report[day]}
+          mode=${report[mode]}
+          endpoint="repos/$GITHUB_REPOSITORY/actions/artifacts"
+          marker="flight-prices-attempt-$day-$mode"
+          previous=$(gh api --method GET "$endpoint" -f "name=$marker" --jq '.total_count')
+          if [[ $previous != 0 ]]; then
+            echo "Skipped because another run already claimed this report."
+            exit 0
+          fi
+          {
+            printf '%s\n' "$slot"
+            printf 'marker=%s\n' "$marker"
+          } >> "$GITHUB_OUTPUT"
+          if [[ $mode == evening ]]; then
+            morning_run=$(gh api --method GET "$endpoint" -f "name=flight-prices-morning-$day" \
+              --jq '[.artifacts[] | select(.expired == false) | .workflow_run.id][0] // empty')
+            printf 'morning-run=%s\n' "$morning_run" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check required credentials
+        if: steps.slot.outputs.mode != ''
+        env:
+          SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+          LINE_USER_ID_2: ${{ secrets.LINE_USER_ID_2 }}
+        run: python3 -B flight_prices.py preflight
+
+      - name: Configure report directory
+        if: steps.slot.outputs.mode != ''
+        run: printf 'REPORT_DIRECTORY=%s/flight-prices\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Restore this morning's prices
+        if: steps.slot.outputs.morning-run != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: flight-prices-morning-${{ steps.slot.outputs.day }}
+          path: ${{ env.REPORT_DIRECTORY }}
+          run-id: ${{ steps.slot.outputs.morning-run }}
+          github-token: ${{ github.token }}
+
+      - name: Prepare quota marker
+        if: steps.slot.outputs.mode != ''
+        run: |
+          mkdir -p "$REPORT_DIRECTORY"
+          printf '%s\n' "$GITHUB_RUN_ID" > "$REPORT_DIRECTORY/attempt.txt"
+
+      - name: Claim today's quota before querying
+        if: steps.slot.outputs.mode != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.slot.outputs.marker }}
+          path: ${{ env.REPORT_DIRECTORY }}/attempt.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Query fares and prepare the report
+        if: steps.slot.outputs.mode != ''
+        env:
+          SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
+          REPORT_MODE: ${{ steps.slot.outputs.mode }}
+          REPORT_DAY: ${{ steps.slot.outputs.day }}
+        run: python3 -B flight_prices.py quote "$REPORT_MODE" "$REPORT_DAY" --directory "$REPORT_DIRECTORY"
+
+      - name: Save morning prices for evening comparison
+        if: steps.slot.outputs.mode == 'morning'
+        uses: actions/upload-artifact@v4
+        with:
+          name: flight-prices-morning-${{ steps.slot.outputs.day }}
+          path: ${{ env.REPORT_DIRECTORY }}/morning.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Send one LINE message to each recipient
+        if: steps.slot.outputs.mode != ''
+        env:
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+          LINE_USER_ID_2: ${{ secrets.LINE_USER_ID_2 }}
+          REPORT_MODE: ${{ steps.slot.outputs.mode }}
+          REPORT_DAY: ${{ steps.slot.outputs.day }}
+        run: python3 -B flight_prices.py notify "$REPORT_MODE" "$REPORT_DAY" --directory "$REPORT_DIRECTORY"
