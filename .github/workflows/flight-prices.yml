@@ -78,7 +78,7 @@ jobs:
       - name: Check required credentials
         if: steps.slot.outputs.mode != ''
         env:
-          SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
+          SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
           LINE_USER_ID_2: ${{ secrets.LINE_USER_ID_2 }}
@@ -115,7 +115,7 @@ jobs:
       - name: Query fares and prepare the report
         if: steps.slot.outputs.mode != ''
         env:
-          SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
+          SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
           REPORT_MODE: ${{ steps.slot.outputs.mode }}
           REPORT_DAY: ${{ steps.slot.outputs.day }}
         run: python3 -B flight_prices.py quote "$REPORT_MODE" "$REPORT_DAY" --directory "$REPORT_DIRECTORY"
