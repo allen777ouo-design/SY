@@ -1,0 +1,44 @@
+name: LINE push test
+on: workflow_dispatch
+permissions: {}
+jobs:
+  push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send one test message
+        env:
+          LINE_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, urllib.request, urllib.error
+
+          token = os.environ.get('LINE_TOKEN', '').strip()
+          user = os.environ.get('LINE_USER_ID', '').strip()
+          if not token or not re.fullmatch(r'U[0-9a-f]{32}', user):
+              raise SystemExit('Check the two repository secrets.')
+          body = {'to': user, 'messages': [{'type': 'text',
+                  'text': '小BO出國：LINE 推播測試成功'}]}
+          req = urllib.request.Request(
+              'https://api.line.me/v2/bot/message/push',
+              data=json.dumps(body).encode('utf-8'),
+              headers={'Authorization': 'Bearer ' + token,
+                       'Content-Type': 'application/json'},
+              method='POST')
+          try:
+              with urllib.request.urlopen(req, timeout=20) as response:
+                  print(f'LINE API accepted the message (HTTP {response.status}).')
+          except urllib.error.HTTPError as error:
+              raise SystemExit(f'LINE API rejected the request (HTTP {error.code}).')
+          PY
+
+
+
+
+
+
+
+
+
+
+1.
