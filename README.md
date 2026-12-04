@@ -1,6 +1,6 @@
 # 台日機票查價與 LINE 推播
 
-GitHub Actions 在台灣時間每天 **07:45** 查價，**19:45** 複查。GitHub 排程可能延遲，超過當次時段就跳過。早報與晚報各送一則 LINE 給兩位不同收件人。原有的 `LINE push test` 工作流程仍可單獨使用。
+GitHub Actions 在台灣時間每天 **07:45** 查價，**19:45** 複查。GitHub 排程可能延遲，超過當次時段就跳過。早報與晚報各送一則 LINE 給已設定的收件人（最多兩位）。原有的 `LINE push test` 工作流程仍可單獨使用。
 
 ## 怎麼查價
 
@@ -11,7 +11,7 @@ GitHub Actions 在台灣時間每天 **07:45** 查價，**19:45** 複查。GitHu
 
 ## GitHub Actions secrets
 
-在儲存庫 **Settings → Secrets and variables → Actions** 保留既有的 `LINE_CHANNEL_ACCESS_TOKEN` 與 `LINE_USER_ID`。新增 `SERPAPI_API_KEY`（免費方案）和 `LINE_USER_ID_2`（第二位收件人，與第一位相異）。兩位都需要符合此 LINE 官方帳號的推播條件，例如已加好友。缺少任一必要值時，排程會在查價或推播前停止。
+在儲存庫 **Settings → Secrets and variables → Actions** 保留既有的 `LINE_CHANNEL_ACCESS_TOKEN` 與 `LINE_USER_ID`。使用已設定的 `SERPAPI_KEY`（免費方案）。預設只送給本人；若第二位已同意並加為好友，再設定與第一位相異的 `LINE_USER_ID_2`。缺少任一必要值時，排程會在查價或推播前停止。
 
 ## 不發 LINE 的測試
 
