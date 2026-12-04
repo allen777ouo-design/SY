@@ -31,14 +31,3 @@ jobs:
           except urllib.error.HTTPError as error:
               raise SystemExit(f'LINE API rejected the request (HTTP {error.code}).')
           PY
-
-
-
-
-
-
-
-
-
-
-1.
