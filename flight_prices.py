@@ -249,10 +249,12 @@ def required_secret(name):
 
 def line_credentials():
     token = required_secret("LINE_CHANNEL_ACCESS_TOKEN")
-    recipients = [required_secret("LINE_USER_ID"), required_secret("LINE_USER_ID_2")]
+    recipients = [required_secret("LINE_USER_ID")]
+    if second := os.environ.get("LINE_USER_ID_2", "").strip():
+        recipients.append(second)
     if any(not re.fullmatch(LINE_USER_PATTERN, recipient) for recipient in recipients):
         raise ServiceError("LINE_USER_ID 或 LINE_USER_ID_2 格式不符")
-    if len(set(recipients)) != 2:
+    if len(set(recipients)) != len(recipients):
         raise ServiceError("LINE_USER_ID 與 LINE_USER_ID_2 必須是不同收件人")
     return token, recipients
 
@@ -260,10 +262,12 @@ def line_credentials():
 def notify(day, mode, message, token, recipients):
     if len(message.encode("utf-16-le")) // 2 > 5000:
         raise ServiceError("LINE 報告超過 5000 字，未送出")
-    body = {"to": recipients, "messages": [{"type": "text", "text": message}]}
+    single = len(recipients) == 1
+    url = LINE_URL.replace("/multicast", "/push") if single else LINE_URL
+    body = {"to": recipients[0] if single else recipients, "messages": [{"type": "text", "text": message}]}
     retry_key = uuid5(NAMESPACE_URL, f"{os.environ.get('GITHUB_REPOSITORY', 'SY')}/flights/{day}/{mode}")
     request = Request(
-        LINE_URL, json.dumps(body).encode(),
+        url, json.dumps(body).encode(),
         {"Content-Type": "application/json", "Authorization": f"Bearer {token}",
          "X-Line-Retry-Key": str(retry_key)},
         method="POST",
@@ -307,7 +311,7 @@ def main():
             print(f"day={now.date()}\nmode={mode}")
         return
     if args.action == "preflight":
-        names = ("SERPAPI_API_KEY", "LINE_CHANNEL_ACCESS_TOKEN", "LINE_USER_ID", "LINE_USER_ID_2")
+        names = ("SERPAPI_KEY", "LINE_CHANNEL_ACCESS_TOKEN", "LINE_USER_ID")
         missing = [name for name in names if not os.environ.get(name, "").strip()]
         if missing:
             raise ServiceError("缺少 GitHub Actions secrets：" + "、".join(missing))
@@ -318,10 +322,10 @@ def main():
     report = args.directory / "report.txt"
     if args.action == "notify":
         notify(args.day, args.mode, report.read_text(encoding="utf-8"), *line_credentials())
-        print("LINE 接受發給兩位收件人的訊息。")
+        print("LINE 已接受報表。")
         return
 
-    key = required_secret("SERPAPI_API_KEY")
+    key = required_secret("SERPAPI_KEY")
     args.directory.mkdir(parents=True, exist_ok=True)
     if args.mode == "morning":
         morning = morning_quote(args.day, key)
