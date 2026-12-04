@@ -1,0 +1,67 @@
+name: Flight price dry run
+on: workflow_dispatch
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check four Japan routes without sending LINE
+        env:
+          SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          from datetime import datetime, timedelta
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import urlencode
+          from urllib.request import urlopen
+          from zoneinfo import ZoneInfo
+
+          key = os.environ.get('SERPAPI_KEY', '').strip()
+          if not key:
+              sys.exit('Add the repository secret SERPAPI_KEY first.')
+          today = datetime.now(ZoneInfo('Asia/Taipei')).date()
+          out = today + timedelta(days=28)
+          back = out + timedelta(days=7)
+          common = dict(engine='google_flights', adults=2, stops=1,
+                        travel_class=1, currency='TWD', gl='tw', hl='en',
+                        deep_search='true', api_key=key)
+          success = 0
+          for go, ret in [('KIX', 'KIX'), ('NGO', 'NGO'),
+                          ('KIX', 'NGO'), ('NGO', 'KIX')]:
+              params = dict(common)
+              if go == ret:
+                  params.update(type=1, departure_id='TPE', arrival_id=go,
+                                outbound_date=str(out), return_date=str(back))
+              else:
+                  legs = [{'departure_id':'TPE', 'arrival_id':go, 'date':str(out)},
+                          {'departure_id':ret, 'arrival_id':'TPE', 'date':str(back)}]
+                  params.update(type=3, multi_city_json=json.dumps(legs))
+              label = f'TPE-{go} / {ret}-TPE, {out} to {back}'
+              try:
+                  with urlopen('https://serpapi.com/search.json?' + urlencode(params), timeout=45) as response:
+                      result = json.load(response)
+              except HTTPError as exc:
+                  print(f'{label}: API HTTP {exc.code}')
+                  continue
+              except (URLError, TimeoutError, ValueError):
+                  print(f'{label}: unable to read the API response')
+                  continue
+              if result.get('error'):
+                  print(f'{label}: API returned an error or no flights')
+                  continue
+              quotes = [q for q in (result.get('best_flights') or []) +
+                        (result.get('other_flights') or [])
+                        if isinstance(q.get('price'), (int, float)) and q['price'] > 0]
+              if not quotes:
+                  print(f'{label}: no priced candidates')
+                  continue
+              success += 1
+              price = min(q['price'] for q in quotes)
+              print(f'{label}: {len(quotes)} priced candidates, lowest listed TWD {price:,.0f}.')
+              print('Candidate only: return leg, baggage and final itinerary not verified.')
+          print(f'Data returned for {success}/4 sample routes. No LINE message sent.')
+          if not success:
+              sys.exit(1)
+          PY
