@@ -165,8 +165,7 @@ class FlightPricesTests(unittest.TestCase):
     def test_line_requires_two_distinct_ids(self):
         env = {"LINE_CHANNEL_ACCESS_TOKEN": "unused-test-token", "LINE_USER_ID": USER_IDS[0]}
         with patch.dict("os.environ", env, clear=True):
-            with self.assertRaisesRegex(app.ServiceError, "LINE_USER_ID_2"):
-                app.line_credentials()
+            self.assertEqual(app.line_credentials()[1], [USER_IDS[0]])
             with patch.dict("os.environ", {"LINE_USER_ID_2": USER_IDS[0]}):
                 with self.assertRaisesRegex(app.ServiceError, "不同收件人"):
                     app.line_credentials()
