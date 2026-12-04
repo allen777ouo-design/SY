@@ -23,7 +23,9 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - run: python3 -B -m unittest discover -s tests -v
 
   report:
@@ -34,7 +36,9 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Identify today's report and check for an earlier attempt
         id: slot
@@ -86,7 +90,7 @@ jobs:
 
       - name: Restore this morning's prices
         if: steps.slot.outputs.morning-run != ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: flight-prices-morning-${{ steps.slot.outputs.day }}
           path: ${{ env.REPORT_DIRECTORY }}
@@ -101,7 +105,7 @@ jobs:
 
       - name: Claim today's quota before querying
         if: steps.slot.outputs.mode != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ steps.slot.outputs.marker }}
           path: ${{ env.REPORT_DIRECTORY }}/attempt.txt
@@ -118,7 +122,7 @@ jobs:
 
       - name: Save morning prices for evening comparison
         if: steps.slot.outputs.mode == 'morning'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: flight-prices-morning-${{ steps.slot.outputs.day }}
           path: ${{ env.REPORT_DIRECTORY }}/morning.json
