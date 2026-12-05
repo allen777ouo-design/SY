@@ -1,15 +1,34 @@
 """Manual, non-scheduled report: eight rolling calendars, then exact quote checks."""
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from urllib.parse import urlencode
 
 import flight_prices as fares
+
+
+def manual_calendar(leg, category, day, key):
+    # A standalone run only needs 90 departure days (+10 for the final returns).
+    begin = day + timedelta(days=1)
+    end = day + timedelta(days=90 if leg.startswith("out_") else 100)
+    target = (leg, category) == ("out_ngo", "full_service")
+    try:
+        result = fares.fetch_calendar(leg, category, day, key, start=begin, end=end, raise_errors=True)
+        if not target or len(result["prices"]) == 90:
+            return result
+    except fares.ServiceError as exc:
+        if not target or any(f"HTTP {code}" in str(exc) for code in (401, 403, 429)):
+            raise
+    print("桃園→名古屋傳統航空：改用不重疊的兩段 45 天，搜尋條件不變", flush=True)
+    cutoff = day + timedelta(days=45)
+    first = fares.fetch_calendar(leg, category, day, key, start=begin, end=cutoff, raise_errors=True)
+    second = fares.fetch_calendar(leg, category, day, key, start=cutoff + timedelta(days=1), end=end, raise_errors=True)
+    return {"day": str(day), "prices": {**first["prices"], **second["prices"]}}
 
 
 def verified_report(day, key):
     calendars = {}
     for category in fares.CLASSES:
         for leg in fares.LEGS:
-            snapshot = fares.fetch_calendar(leg, category, day, key)
+            snapshot = manual_calendar(leg, category, day, key)
             if not snapshot:
                 raise fares.ServiceError(f"{leg} {fares.CLASSES[category]} 日曆未取得，沒有送出")
             calendars[f"{leg}/{category}"] = snapshot
@@ -47,8 +66,8 @@ def main():
     key = fares.required_secret("SERPAPI_KEY")
     quota_url = "https://serpapi.com/account.json?" + urlencode({"api_key": key})
     quota = fares.get_json(quota_url, "SerpApi quota").get("plan_searches_left")
-    # Maximum 24 searches; keep 12 for the next two scheduled days.
-    if type(quota) is not int or quota < 36:
+    # Maximum 26 searches, including the two diagnostic partitions. Keep 12 for scheduled runs.
+    if type(quota) is not int or quota < 38:
         raise fares.ServiceError("剩餘方案額度不足或無法確認，未額外查價或送出")
     day = datetime.now(fares.TAIPEI).date()
     if day != date(2026, 12, 5):
