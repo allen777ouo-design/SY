@@ -65,6 +65,10 @@ class FlightPricesTests(unittest.TestCase):
                 day = DAY + timedelta(days=offset)
                 state = app.morning_quote(day, "unused", state)
                 self.assertIn(search.call_count, (2, 4))
+                if offset == 0:
+                    self.assertEqual(search.call_count, 4)
+                    self.assertEqual(set(state["calendars"]), {"out_kix/low_cost", "in_kix/low_cost"})
+                    self.assertTrue(state["rows"][0]["confirmed"])
             self.assertEqual(len(state["calendars"]), 8)
             self.assertTrue(all(row["estimate"] for row in state["rows"]))
             self.assertTrue(all(row["departures"] == 90 and row["returns"] == 95 for row in state["rows"]))
@@ -145,7 +149,7 @@ class FlightPricesTests(unittest.TestCase):
             data = json.dumps(bubble, ensure_ascii=False)
             for value in (app.ROUTES[i][0], "廉航", "傳統航空", "NT$ 13,000", "NT$ 12,500",
                           "08:20", "19:10", "Tigerair Taiwan IT 210", "Peach MM 029",
-                          "待核實航空與起飛時間", "google.com/travel/flights?"):
+                          "待核實航空與起飛時間", "兩位成人含稅總價", "托運行李：未確認", "google.com/travel/flights?"):
                 self.assertIn(value, data)
             self.assertEqual(data.count('"type": "uri"'), 2)
             self.assertLess(len(data.encode()), 30_000)
