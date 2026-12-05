@@ -1,9 +1,9 @@
-name: One-time LINE delivery with previously checked fares
+name: One-time LINE available fare results
 on: workflow_dispatch
 permissions:
   contents: read
 concurrency:
-  group: one-time-20261205-line-card
+  group: one-time-20261205-partial-fares
   cancel-in-progress: false
 jobs:
   deliver:
@@ -14,11 +14,10 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Send one labeled fare card to both configured recipients
+      - name: Send only the available fare results to the primary recipient
         env:
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
-          LINE_USER_ID_2: ${{ secrets.LINE_USER_ID_2 }}
         run: |
           python3 -B - <<'PY'
           from datetime import date, datetime
@@ -27,15 +26,13 @@ jobs:
           if day != date(2026, 12, 5):
               raise SystemExit('此單次通知已到期，未送出。')
           token, recipients = app.line_credentials()
-          if len(recipients) != 2:
-              raise SystemExit('未找到兩位已設定的收件人，未送出。')
-          headline = '小BO出國｜機票推播收件確認'
-          text = '12/5 稍早核對・兩人經濟艙直飛・去回分開買'
+          headline = '小BO出國｜12/5 機票加查（部分結果）'
+          text = '兩人經濟艙直飛・去回分開買・稍早核對'
           rows = [
               ('桃園 ↔ 大阪關西', 'NT$ 14,302', '2027/02/15～02/24｜去：台灣虎航・回：樂桃'),
               ('桃園 ↔ 名古屋', 'NT$ 15,322', '2026/12/27～2027/01/06｜去：樂桃・回：台灣虎航'),
           ]
-          disclaimer = '以上是先前核對的示例，不是即時價格或 90 天最低價。托運行李未確認。'
+          disclaimer = '不是即時價格，也不是已證實的 90 天最低價。行李與上述班次時間未重新核對。'
           cards = []
           for route, price, dates in rows:
               contents = [app.flex_text(route, size='lg', weight='bold'),
@@ -44,8 +41,16 @@ jobs:
                           app.flex_text(disclaimer, size='xs', color='#536579')]
               header = app.flex_box([app.flex_text(headline, color='#FFFFFF')], backgroundColor='#176D65')
               cards.append({'type': 'bubble', 'size': 'mega', 'header': header, 'body': app.flex_box(contents, spacing='md')})
+          headline_extra = '未核實的結果'
+          cards.append({'type': 'bubble', 'size': 'mega', 'body': app.flex_box([
+              app.flex_text(headline_extra, size='lg', weight='bold'),
+              app.flex_text('大阪進名古屋出、名古屋進大阪出，以及傳統航空，暫不列價格。'),
+              app.flex_text('另找到大阪候選：2/15 台灣虎航 IT212 14:40 去，2/25 樂桃 MM23 07:15 回；來源顯示單人 NT$7,057，兩人總價未核實。'),
+              {'type': 'button', 'height': 'sm', 'action': {'type': 'uri', 'label': '看大阪候選明細',
+                 'uri': 'https://flycheapclub.com/en/from-taipei/deal/TPE-OSA-roundtrip-2027-02-15-2027-02-25/'}},
+          ], spacing='md')})
           card = {'type': 'flex', 'altText': headline, 'contents': {'type': 'carousel', 'contents': cards}}
           fallback = '\n'.join([headline, text, *['｜'.join(row) for row in rows], disclaimer])
-          app.notify(day, 'one-off-delivery-card', fallback, token, recipients, flex_message=card)
-          print('LINE 已接受單次機票示例卡片。')
+          app.notify(day, 'one-off-partial-fares', fallback, token, recipients, flex_message=card)
+          print('LINE 已接受單次部分機票報表。')
           PY
