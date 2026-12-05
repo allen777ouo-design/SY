@@ -18,6 +18,7 @@ def offer(origin, destination, day, number, price, *, notes=()):
             "departure_airport": {"id": origin, "time": f"{day} 09:00"},
             "arrival_airport": {"id": destination},
             "flight_number": number,
+            "airline": "Sample Airline",
             "extensions": list(notes),
         }],
     }
@@ -32,102 +33,67 @@ def response(*offers):
 
 
 class FlightPricesTests(unittest.TestCase):
-    def test_rotation_covers_every_offset_and_stay(self):
-        dates = set()
-        for offset in range(540):
-            today = DAY + timedelta(days=offset)
-            leaving, returning = app.plan(today)
-            dates.add(((leaving - today).days, (returning - leaving).days))
-        self.assertEqual(dates, {(i, j) for i in range(1, 91) for j in range(5, 11)})
+    def test_calendar_pairs_whole_window_and_all_stay_lengths(self):
+        days = {str(DAY + timedelta(days=i)): 7000 for i in range(1, 101)}
+        calendars = {"out_kix/low_cost": {"day": str(DAY), "prices": days},
+                     "in_kix/low_cost": {"day": str(DAY), "prices": days}}
+        pairs, out_days, in_days = app.calendar_choices(DAY, calendars, "out_kix", "in_kix", "low_cost")
+        self.assertEqual((len(pairs), out_days, in_days), (540, 90, 95))
+        self.assertIn((14000, str(DAY + timedelta(days=90)), str(DAY + timedelta(days=100))), pairs)
 
-    def test_morning_uses_four_queries_and_ranks_eight_combinations(self):
+    def test_four_days_populate_eight_series_under_daily_cap(self):
         def sample(url, service):
-            params = parse_qs(urlsplit(url).query)
-            expected = {
-                "engine": "google_flights", "type": "2", "stops": "1",
-                "travel_class": "1", "adults": "2", "currency": "TWD",
-            }
-            for parameter, value in expected.items():
-                self.assertEqual(params[parameter], [value])
-            self.assertNotIn("no_cache", params)
-            origin, destination, outbound = (
-                params[key][0] for key in ("departure_id", "arrival_id", "outbound_date")
-            )
-            connecting = offer(origin, destination, outbound, "MM 998", 40)
-            connecting["flights"].append(connecting["flights"][0])
-            return response(
-                offer(origin, destination, outbound, "MM 900", 4000),
-                offer(origin, destination, outbound, "IT 200", 3000),
-                offer(origin, destination, outbound, "BR 100", 6000, notes=["Checked bag included"]),
-                offer(origin, destination, DAY, "IT 299", 20),
-                offer(origin, destination, outbound, "XX 999", 30),
-                connecting,
-            )
+            q = {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}
+            self.assertEqual((q["stops"], q["adults"], q["currency"]), ("1", "2", "TWD"))
+            orig, dest = q["departure_id"], q["arrival_id"]
+            if q["engine"] == "google_flights_calendar":
+                allowed = q["include_airlines"].split(",")
+                self.assertNotEqual("IT" in allowed, "BR" in allowed)
+                start, end = map(date.fromisoformat, (q["date_range_start"], q["date_range_end"]))
+                self.assertEqual((end - start).days + 1, 93 if orig == "TPE" else 103)
+                return {"search_metadata": {"status": "Success"}, "prices": [
+                    {"outbound_date": str(start + timedelta(days=i)), "price": 6000 if "IT" in allowed else 9000}
+                    for i in range((end - start).days + 1)
+                ]}
+            return response(offer(orig, dest, q["outbound_date"], "IT 200", 6000),
+                            offer(orig, dest, q["outbound_date"], "BR 200", 9000))
 
+        state = None
         with patch.object(app, "get_json", side_effect=sample) as search:
-            morning = app.morning_quote(DAY, "unused-test-value")
-        self.assertEqual(search.call_count, 4)
-        queries = [parse_qs(urlsplit(call.args[0]).query) for call in search.call_args_list]
-        self.assertEqual(
-            {(query["departure_id"][0], query["arrival_id"][0]) for query in queries},
-            set(app.LEGS.values()),
-        )
-        for query in queries:
-            expected_day = morning["departure"] if query["departure_id"] == ["TPE"] else morning["return"]
-            self.assertEqual(query["outbound_date"], [expected_day])
-        report = app.render("morning", DAY, morning)
-        self.assertEqual(report.count("分開購買"), 8)
-        self.assertEqual(report.count("NT$ 6,000"), 4)
-        self.assertEqual(report.count("NT$ 12,000"), 4)
-        self.assertEqual(report.count("https://www.google.com/travel/flights?"), 4)
-        self.assertIn("Checked bag included", report)
-        self.assertIn("未提供，請查票價明細", report)
-        self.assertLessEqual(len(report.encode("utf-16-le")) // 2, 5000)
+            for offset in range(4):
+                search.reset_mock()
+                day = DAY + timedelta(days=offset)
+                state = app.morning_quote(day, "unused", state)
+                self.assertIn(search.call_count, (2, 4))
+            self.assertEqual(len(state["calendars"]), 8)
+            self.assertTrue(all(row["estimate"] for row in state["rows"]))
+            self.assertTrue(all(row["departures"] == 90 and row["returns"] == 95 for row in state["rows"]))
+            report = app.render("morning", day, state)
+            self.assertIn("日曆最低估價", report)
+            self.assertIn("09:00 Sample Airline", report)
+            self.assertIn("www.google.com/travel/flights?", report)
+            self.assertLessEqual(len(report.encode("utf-16-le")) // 2, 5000)
+            search.reset_mock()
+            result = app.evening_quote(day, "unused", state)
+            self.assertEqual(search.call_count, 2)
+            self.assertIn("晚間已複查原班次", app.render("evening", day, *result))
+            for call in search.call_args_list:
+                self.assertEqual(parse_qs(urlsplit(call.args[0]).query)["no_cache"], ["true"])
 
-    def test_evening_rechecks_exact_cheapest_open_jaw_flights_in_two_queries(self):
-        leaving, returning = app.plan(DAY)
-        scores = {"out_kix": 1000, "out_ngo": 5000, "in_kix": 6000, "in_ngo": 2000}
+    def test_detail_requires_nonstop_and_departure_time(self):
+        bad = offer("TPE", "KIX", DAY, "IT 299", 1)
+        bad["flights"][0]["departure_airport"]["time"] = str(DAY)
+        connecting = offer("TPE", "KIX", DAY, "IT 899", 2)
+        connecting["flights"].append(connecting["flights"][0])
+        valid = offer("TPE", "KIX", DAY, "IT 206", 5000, notes=["Checked bag included"])
+        fares = app.parse_fares(response(bad, connecting, valid), "TPE", "KIX", DAY, {})
+        self.assertEqual(fares["low_cost"]["flight"], "IT 206")
+        self.assertEqual(fares["low_cost"]["departure_time"], "09:00")
+        self.assertEqual(fares["low_cost"]["airline"], "Sample Airline")
 
-        def morning_leg(key, *args, **kwargs):
-            return {"fares": {"low_cost": {"price": scores[key], "flight": "IT 200", "baggage": "未提供"}}}
-
-        def evening_response(url, service):
-            params = parse_qs(urlsplit(url).query)
-            self.assertEqual(params["no_cache"], ["true"])
-            origin, destination, day = (
-                params[key][0] for key in ("departure_id", "arrival_id", "outbound_date")
-            )
-            return response(offer(origin, destination, day, "IT 999", 100),
-                            offer(origin, destination, day, "IT 200", 2500))
-
-        with patch.object(app, "fetch_leg", side_effect=morning_leg):
-            morning = app.morning_quote(DAY, "unused")
-        with patch.object(app, "get_json", side_effect=evening_response) as search:
-            args = app.evening_quote(DAY, "unused", morning)
-        self.assertEqual(search.call_count, 2)
-        queries = [parse_qs(urlsplit(call.args[0]).query) for call in search.call_args_list]
-        self.assertEqual(
-            [(q["departure_id"][0], q["arrival_id"][0], q["outbound_date"][0]) for q in queries],
-            [("TPE", "KIX", str(leaving)), ("NGO", "TPE", str(returning))],
-        )
-        report = app.render("evening", DAY, *args)
-        self.assertIn("大阪進・名古屋出｜晚上重新查價", report)
-        self.assertIn("NT$ 5,000", report)
-        self.assertIn("早報價格，晚上未重查", report)
-        self.assertNotIn("IT 999", report)
-
-        fresh = {"out_kix": {"fares": {}}, "in_ngo": args[2]["in_ngo"]}
-        self.assertIn("晚上未再找到早報班次", app.render("evening", DAY, morning, 2, fresh))
-        fresh["out_kix"]["error"] = "SerpApi HTTP 429"
-        failed = app.render("evening", DAY, morning, 2, fresh)
-        self.assertIn("晚上複查未完成", failed)
-        self.assertIn("NT$ 3,000", failed)
-
-    def test_missing_morning_skips_queries(self):
+    def test_missing_or_old_morning_skips_queries(self):
         with patch.object(app, "get_json") as search:
-            for state in (None, {"day": "2026-12-04"}, {
-                "day": str(DAY), "departure": "2026-12-09", "return": "2026-12-14", "legs": {},
-            }):
+            for state in (None, {"day": "2026-12-04"}, {"day": str(DAY), "legs": {}}):
                 report = app.render("evening", DAY, *app.evening_quote(DAY, "unused", state))
                 self.assertIn("晚", report)
                 self.assertNotIn("NT$", report)
