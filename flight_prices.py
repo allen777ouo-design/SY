@@ -194,7 +194,9 @@ def morning_quote(day, key, previous=None):
     details = {k: v for k, v in previous.get("details", {}).items() if recent(v, day)}
     tried = {k: v for k, v in previous.get("tried", {}).items() if recent({"day": v}, day)}
     # Oldest-attempt-first prevents failing routes from starving the other calendars.
-    series = [(leg, cat) for cat in CLASSES for leg in LEGS]
+    # Break ties by pairing each airport's outbound and return calendars.
+    paired_legs = ("out_kix", "in_kix", "out_ngo", "in_ngo")
+    series = [(leg, cat) for cat in CLASSES for leg in paired_legs]
     for leg, cat in sorted(series, key=lambda x: tried.get("/".join(x), ""))[:2]:
         k = f"{leg}/{cat}"
         tried[k] = str(day)
@@ -293,20 +295,23 @@ def flex_fare(row, outbound, inbound, selected, fresh):
     if quoted:
         price, leaving, returning, checked, first, second = quoted
         items += [flex_text(f"NT$ {price:,}", size="xl", color="#136A60", weight="bold"),
-                  flex_text(f"已核實候選最低｜較早查價日 {checked[5:]}", size="xs", color="#536579")]
+                  flex_text(f"兩位成人含稅總價｜已核實候選最低｜較早查價日 {checked[5:]}", size="xs", color="#536579")]
         for label, leg, flight_day, fare in (("去", outbound, leaving, first),
                                              ("回", inbound, returning, second)):
             origin, dest = LEGS[leg]
+            note = fare.get("baggage") or ""
+            checked_bag = note if re.search(r"checked bag", note, re.I) else "未確認"
             items += [flex_text(f"{label} {origin}→{dest}｜{flight_day[5:]} {fare['departure_time']}",
                                 weight="bold"),
                       flex_text(f"{fare['airline']} {fare['flight']}"),
+                      flex_text(f"托運行李：{checked_bag}", size="xs", color="#536579"),
                       {"type": "button", "height": "sm", "style": "link", "color": "#136A60",
                        "action": {"type": "uri", "label": f"查{label}程票價", "uri": flight_link(leg, flight_day)}}]
         if check_note:
             items.append(flex_text(check_note, size="xs", color="#536579"))
     if row["estimate"]:
         price, leaving, returning = row["estimate"]
-        items.append(flex_text(f"日曆最低估價 NT$ {price:,}｜{leaving[5:]}～{returning[5:]}",
+        items.append(flex_text(f"日曆最低估價 NT$ {price:,}（兩人）｜{leaving[5:]}～{returning[5:]}",
                                size="xs", color="#536579"))
     if not quoted:
         note = "待核實航空與起飛時間" if row["estimate"] else "暫無兩段都有報價的候選"
