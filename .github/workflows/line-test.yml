@@ -1,33 +1,25 @@
-name: LINE push test
+name: One-time verified LINE fare report
 on: workflow_dispatch
-permissions: {}
+permissions:
+  contents: read
+concurrency:
+  group: one-time-20261205-fare-report
+  cancel-in-progress: false
 jobs:
-  push:
+  verify-and-push:
+    if: github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && github.ref == 'refs/heads/dot/one-time-verified-fares-1205'
     runs-on: ubuntu-latest
+    timeout-minutes: 12
     steps:
-      - name: Send one test message
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Run offline report and delivery tests
+        run: python3 -B -m unittest discover -s tests -v
+      - name: Verify all eight fares, then deliver once
         env:
-          LINE_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
-        run: |
-          python3 - <<'PY'
-          import json, os, re, urllib.request, urllib.error
-
-          token = os.environ.get('LINE_TOKEN', '').strip()
-          user = os.environ.get('LINE_USER_ID', '').strip()
-          if not token or not re.fullmatch(r'U[0-9a-f]{32}', user):
-              raise SystemExit('Check the two repository secrets.')
-          body = {'to': user, 'messages': [{'type': 'text',
-                  'text': '小BO出國：LINE 推播測試成功'}]}
-          req = urllib.request.Request(
-              'https://api.line.me/v2/bot/message/push',
-              data=json.dumps(body).encode('utf-8'),
-              headers={'Authorization': 'Bearer ' + token,
-                       'Content-Type': 'application/json'},
-              method='POST')
-          try:
-              with urllib.request.urlopen(req, timeout=20) as response:
-                  print(f'LINE API accepted the message (HTTP {response.status}).')
-          except urllib.error.HTTPError as error:
-              raise SystemExit(f'LINE API rejected the request (HTTP {error.code}).')
-          PY
+          LINE_USER_ID_2: ${{ secrets.LINE_USER_ID_2 }}
+        run: python3 -B one_time_fares.py
