@@ -46,8 +46,15 @@ def get_json(request, service):
             payload = json.load(response)
     except HTTPError as error:
         raise ServiceError(f"{service} HTTP {error.code}") from None
-    except (URLError, TimeoutError, OSError, ValueError):
-        raise ServiceError(f"{service} 連線失敗或回應格式錯誤") from None
+    except TimeoutError:
+        raise ServiceError(f"{service} 連線或讀取逾時") from None
+    except URLError as error:
+        reason = "連線或讀取逾時" if isinstance(error.reason, TimeoutError) else "連線失敗"
+        raise ServiceError(f"{service} {reason}") from None
+    except OSError:
+        raise ServiceError(f"{service} 連線失敗") from None
+    except ValueError:
+        raise ServiceError(f"{service} 回應不是有效 JSON") from None
     if not isinstance(payload, dict):
         raise ServiceError(f"{service} 回應格式錯誤")
     return payload
@@ -138,11 +145,11 @@ def fetch_leg(key, flight_day, api_key, *, refresh, preferred=None):
         return {"error": message, "fares": {}}
 
 
-def fetch_calendar(leg, category, day, key):
+def fetch_calendar(leg, category, day, key, *, start=None, end=None, raise_errors=False):
     origin, destination = LEGS[leg]
-    start = day + timedelta(days=1)
+    start = start or day + timedelta(days=1)
     # Three extra days keep the rolling window populated between scheduled refreshes.
-    end = day + timedelta(days=93 if leg.startswith("out_") else 103)
+    end = end or day + timedelta(days=93 if leg.startswith("out_") else 103)
     params = {
         "engine": "google_flights_calendar", "departure_id": origin,
         "arrival_id": destination, "date_range_start": str(start), "date_range_end": str(end),
@@ -152,8 +159,13 @@ def fetch_calendar(leg, category, day, key):
     }
     try:
         data = get_json(f"{SERPAPI_URL}?{urlencode(params)}", "SerpApi")
-        if data.get("error") or data.get("search_metadata", {}).get("status") != "Success":
-            raise ServiceError("票價日曆未成功")
+        error = data.get("error")
+        if isinstance(error, str) and ("hasn\'t returned any results" in error or "didn\'t return any results" in error):
+            raise ServiceError("供應商回傳無結果")
+        if error or data.get("search_metadata", {}).get("status") != "Success":
+            raise ServiceError("供應商回傳查詢失敗")
+        if not isinstance(data.get("prices"), list):
+            raise ServiceError("供應商回傳格式不符（缺少價格清單）")
         table = {}
         for row in data["prices"]:
             price = row.get("price")
@@ -161,8 +173,12 @@ def fetch_calendar(leg, category, day, key):
             if start <= d <= end and type(price) is int and price > 0:
                 table[str(d)] = min(price, table.get(str(d), price))
         return {"day": str(day), "prices": table}
-    except (ServiceError, KeyError, TypeError, AttributeError, ValueError):
-        print(f"{origin}–{destination} {CLASSES[category]}：票價日曆未更新", file=sys.stderr)
+    except (ServiceError, KeyError, TypeError, AttributeError, ValueError) as exc:
+        reason = str(exc) if isinstance(exc, ServiceError) else "供應商回傳格式不符（日期或價格欄）"
+        message = f"{origin}–{destination} {CLASSES[category]}（{start}～{end}）：{reason}"
+        print(message, file=sys.stderr)
+        if raise_errors:
+            raise ServiceError(message) from None
         return None
 
 
