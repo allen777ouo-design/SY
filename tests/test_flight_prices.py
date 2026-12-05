@@ -65,6 +65,10 @@ class FlightPricesTests(unittest.TestCase):
                 day = DAY + timedelta(days=offset)
                 state = app.morning_quote(day, "unused", state)
                 self.assertIn(search.call_count, (2, 4))
+                if offset == 0:
+                    self.assertEqual(search.call_count, 4)
+                    self.assertEqual(set(state["calendars"]), {"out_kix/low_cost", "in_kix/low_cost"})
+                    self.assertTrue(state["rows"][0]["confirmed"])
             self.assertEqual(len(state["calendars"]), 8)
             self.assertTrue(all(row["estimate"] for row in state["rows"]))
             self.assertTrue(all(row["departures"] == 90 and row["returns"] == 95 for row in state["rows"]))
@@ -127,6 +131,43 @@ class FlightPricesTests(unittest.TestCase):
         with patch.object(app, "urlopen", side_effect=accepted) as network:
             app.notify(DAY, "evening", "offline test", "unused-test-token", USER_IDS)
         self.assertEqual(network.call_args.args[0].headers["X-line-retry-key"], request.headers["X-line-retry-key"])
+
+    def test_flex_carousel_contains_four_routes_and_both_fare_classes(self):
+        leaving, returning = str(DAY + timedelta(days=17)), str(DAY + timedelta(days=23))
+        first = {"price": 6000, "departure_time": "08:20", "airline": "Tigerair Taiwan", "flight": "IT 210"}
+        second = {"price": 7000, "departure_time": "19:10", "airline": "Peach", "flight": "MM 029"}
+        rows = [{"route": i, "category": cat, "departures": 90, "returns": 95,
+                 "estimate": (12500, leaving, returning),
+                 "confirmed": (13000, leaving, returning, str(DAY), first, second) if cat == "low_cost" else None}
+                for i in range(4) for cat in app.CLASSES]
+        message = app.render_flex("morning", DAY, {"rows": rows})
+        self.assertEqual(message["type"], "flex")
+        self.assertEqual(message["contents"]["type"], "carousel")
+        bubbles = message["contents"]["contents"]
+        self.assertEqual(len(bubbles), 4)
+        for i, bubble in enumerate(bubbles):
+            data = json.dumps(bubble, ensure_ascii=False)
+            for value in (app.ROUTES[i][0], "廉航", "傳統航空", "NT$ 13,000", "NT$ 12,500",
+                          "08:20", "19:10", "Tigerair Taiwan IT 210", "Peach MM 029",
+                          "待核實航空與起飛時間", "兩位成人含稅總價", "托運行李：未確認", "google.com/travel/flights?"):
+                self.assertIn(value, data)
+            self.assertEqual(data.count('"type": "uri"'), 2)
+            self.assertLess(len(data.encode()), 30_000)
+        self.assertLess(len(json.dumps(message["contents"], ensure_ascii=False).encode()), 50_000)
+        fresh = (14000, leaving, returning, str(DAY), first, second)
+        late = app.render_flex("evening", DAY, {"rows": rows}, rows[0], fresh)
+        text = json.dumps(late, ensure_ascii=False)
+        self.assertIn("NT$ 14,000", text)
+        self.assertEqual(text.count("晚間已複查原班次"), 1)
+        self.assertIsNone(app.render_flex("evening", DAY, None))
+
+    def test_flex_sent_as_one_message_in_one_multicast(self):
+        flex = {"type": "flex", "altText": "Test", "contents": {"type": "carousel", "contents": []}}
+        with patch.object(app, "urlopen") as network:
+            network.return_value.__enter__.return_value = Mock(status=200)
+            app.notify(DAY, "morning", "fallback", "unused-test-token", USER_IDS, flex_message=flex)
+        network.assert_called_once()
+        self.assertEqual(json.loads(network.call_args.args[0].data), {"to": USER_IDS, "messages": [flex]})
 
     def test_line_requires_two_distinct_ids(self):
         env = {"LINE_CHANNEL_ACCESS_TOKEN": "unused-test-token", "LINE_USER_ID": USER_IDS[0]}

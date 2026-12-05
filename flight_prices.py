@@ -194,7 +194,9 @@ def morning_quote(day, key, previous=None):
     details = {k: v for k, v in previous.get("details", {}).items() if recent(v, day)}
     tried = {k: v for k, v in previous.get("tried", {}).items() if recent({"day": v}, day)}
     # Oldest-attempt-first prevents failing routes from starving the other calendars.
-    series = [(leg, cat) for cat in CLASSES for leg in LEGS]
+    # Break ties by pairing each airport's outbound and return calendars.
+    paired_legs = ("out_kix", "in_kix", "out_ngo", "in_ngo")
+    series = [(leg, cat) for cat in CLASSES for leg in paired_legs]
     for leg, cat in sorted(series, key=lambda x: tried.get("/".join(x), ""))[:2]:
         k = f"{leg}/{cat}"
         tried[k] = str(day)
@@ -264,6 +266,89 @@ def evening_quote(day, key, morning):
     return morning, row, (x["price"] + y["price"], leaving, returning, str(day), x, y)
 
 
+def flight_link(leg, flight_day):
+    origin, dest = LEGS[leg]
+    q = urlencode({"q": f"{origin} to {dest} {flight_day} nonstop one way 2 adults", "curr": "TWD"})
+    return f"https://www.google.com/travel/flights?{q}"
+
+
+def flex_text(text, *, size="sm", color="#243449", **style):
+    return {"type": "text", "text": text, "size": size, "color": color, "wrap": True, **style}
+
+
+def flex_box(items, *, spacing="sm", **style):
+    return {"type": "box", "layout": "vertical", "contents": items, "spacing": spacing, **style}
+
+
+def flex_fare(row, outbound, inbound, selected, fresh):
+    quoted = row["confirmed"]
+    check_note = None
+    if row is selected:
+        if isinstance(fresh, str):
+            check_note = fresh
+        elif fresh:
+            quoted, check_note = fresh, "晚間已複查原班次"
+
+    items = [flex_text(CLASSES[row["category"]], weight="bold"),
+             flex_text(f"日曆有價：去 {row['departures']}/90 天・回 {row['returns']}/95 天",
+                       size="xs", color="#536579")]
+    if quoted:
+        price, leaving, returning, checked, first, second = quoted
+        items += [flex_text(f"NT$ {price:,}", size="xl", color="#136A60", weight="bold"),
+                  flex_text(f"兩位成人含稅總價｜已核實候選最低｜較早查價日 {checked[5:]}", size="xs", color="#536579")]
+        for label, leg, flight_day, fare in (("去", outbound, leaving, first),
+                                             ("回", inbound, returning, second)):
+            origin, dest = LEGS[leg]
+            note = fare.get("baggage") or ""
+            checked_bag = note if re.search(r"checked bag", note, re.I) else "未確認"
+            items += [flex_text(f"{label} {origin}→{dest}｜{flight_day[5:]} {fare['departure_time']}",
+                                weight="bold"),
+                      flex_text(f"{fare['airline']} {fare['flight']}"),
+                      flex_text(f"托運行李：{checked_bag}", size="xs", color="#536579"),
+                      {"type": "button", "height": "sm", "style": "link", "color": "#136A60",
+                       "action": {"type": "uri", "label": f"查{label}程票價", "uri": flight_link(leg, flight_day)}}]
+        if check_note:
+            items.append(flex_text(check_note, size="xs", color="#536579"))
+    if row["estimate"]:
+        price, leaving, returning = row["estimate"]
+        items.append(flex_text(f"日曆最低估價 NT$ {price:,}（兩人）｜{leaving[5:]}～{returning[5:]}",
+                               size="xs", color="#536579"))
+    if not quoted:
+        note = "待核實航空與起飛時間" if row["estimate"] else "暫無兩段都有報價的候選"
+        items.append(flex_text(note, size="xs", color="#536579"))
+    return flex_box(items)
+
+
+def render_flex(mode, day, morning, selected=None, fresh=None):
+    if not morning:
+        return None  # Keep the short explanatory text when there is no report.
+    title = f"台日機票{'早報' if mode == 'morning' else '晚報'}｜{day}"
+    scope = f"出發 {(day + timedelta(days=1)):%m/%d}～{(day + timedelta(days=90)):%m/%d}｜停留 5–10 天"
+    bubbles = []
+    for index, (name, outbound, inbound) in enumerate(ROUTES):
+        header = flex_box([
+            flex_text(title, size="xs", color="#FFFFFF"),
+            flex_text(name, size="lg", color="#FFFFFF", weight="bold"),
+            flex_text(scope, size="xs", color="#FFFFFF"),
+        ], backgroundColor="#176D65")
+        body = [flex_text("兩位成人・經濟艙・直飛｜去回分開買", size="xs", color="#536579")]
+        if mode == "evening":
+            note = "僅複查最低已核實組合，其他為先前查價" if selected else "沒有完整的已核實組合，今晚未複查"
+            body.append(flex_text(note, size="xs", color="#536579"))
+        for row in morning["rows"]:
+            if row["route"] == index:
+                body += [{"type": "separator"}, flex_fare(row, outbound, inbound, selected, fresh)]
+        footer = flex_box([flex_text("兩人含稅合計・當地起飛時間。日曆分批更新，未報價日期不算入最低價。托運行李與票價請開連結查明細。",
+                                     size="xs", color="#536579")])
+        bubbles.append({"type": "bubble", "size": "mega", "header": header,
+                        "body": flex_box(body, spacing="md"), "footer": footer})
+    contents = {"type": "carousel", "contents": bubbles}
+    size = lambda value: len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    if size(contents) > 50_000 or any(size(bubble) > 30_000 for bubble in bubbles):
+        return None  # Fall back to the text report if LINE's size limits are exceeded.
+    return {"type": "flex", "altText": f"{title}｜左右滑動比較大阪與名古屋四種航線", "contents": contents}
+
+
 def render(mode, day, morning, selected=None, fresh=None):
     header = f"✈️ 台日機票{'早報' if mode == 'morning' else '晚報'}｜{day}"
     if not morning:
@@ -301,9 +386,7 @@ def render(mode, day, morning, selected=None, fresh=None):
             lines.append(f"{label} {flight_day[5:]} {fare['departure_time']} {fare['airline']} {fare['flight']} 〔{ref}〕")
     lines.append("\n時刻為各機場當地時間；托運行李與訂位價格以購票頁為準。")
     for (leg, flight_day), ref in links.items():
-        origin, dest = LEGS[leg]
-        q = urlencode({"q": f"{origin} to {dest} {flight_day} nonstop one way 2 adults", "curr": "TWD"})
-        lines.append(f"〔{ref}〕 https://www.google.com/travel/flights?{q}")
+        lines.append(f"〔{ref}〕 {flight_link(leg, flight_day)}")
     return "\n".join(lines)
 
 
@@ -326,15 +409,16 @@ def line_credentials():
     return token, recipients
 
 
-def notify(day, mode, message, token, recipients):
-    if len(message.encode("utf-16-le")) // 2 > 5000:
+def notify(day, mode, message, token, recipients, *, flex_message=None):
+    if not flex_message and len(message.encode("utf-16-le")) // 2 > 5000:
         raise ServiceError("LINE 報告超過 5000 字，未送出")
     single = len(recipients) == 1
     url = LINE_URL.replace("/multicast", "/push") if single else LINE_URL
-    body = {"to": recipients[0] if single else recipients, "messages": [{"type": "text", "text": message}]}
+    body = {"to": recipients[0] if single else recipients,
+            "messages": [flex_message or {"type": "text", "text": message}]}
     retry_key = uuid5(NAMESPACE_URL, f"{os.environ.get('GITHUB_REPOSITORY', 'SY')}/flights/{day}/{mode}")
     request = Request(
-        url, json.dumps(body).encode(),
+        url, json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
         {"Content-Type": "application/json", "Authorization": f"Bearer {token}",
          "X-Line-Retry-Key": str(retry_key)},
         method="POST",
@@ -387,8 +471,10 @@ def main():
 
     state = args.directory / "morning.json"
     report = args.directory / "report.txt"
+    cards = args.directory / "report-flex.json"
     if args.action == "notify":
-        notify(args.day, args.mode, report.read_text(encoding="utf-8"), *line_credentials())
+        flex_message = json.loads(cards.read_text(encoding="utf-8")) if cards.is_file() else None
+        notify(args.day, args.mode, report.read_text(encoding="utf-8"), *line_credentials(), flex_message=flex_message)
         print("LINE 已接受報表。")
         return
 
@@ -399,10 +485,15 @@ def main():
         previous = json.loads(prior_path.read_text(encoding="utf-8")) if prior_path.is_file() else None
         morning = morning_quote(args.day, key, previous)
         state.write_text(json.dumps(morning, ensure_ascii=False), encoding="utf-8")
-        message = render(args.mode, args.day, morning)
+        quote = (morning,)
     else:
         morning = json.loads(state.read_text(encoding="utf-8")) if state.is_file() else None
-        message = render(args.mode, args.day, *evening_quote(args.day, key, morning))
+        quote = evening_quote(args.day, key, morning)
+    message = render(args.mode, args.day, *quote)
+    if flex_message := render_flex(args.mode, args.day, *quote):
+        cards.write_text(json.dumps(flex_message, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    else:
+        cards.unlink(missing_ok=True)
     report.write_text(message, encoding="utf-8")
     print(message)
 
