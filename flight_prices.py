@@ -40,13 +40,6 @@ class ServiceError(Exception):
     """An error whose message can be logged without credentials or response data."""
 
 
-def plan(travel_day):
-    """Pick one departure offset and one stay length from the 540 combinations."""
-    length_index, departure_index = divmod(travel_day.toordinal() % 540, 90)
-    departure = travel_day + timedelta(days=departure_index + 1)
-    return departure, departure + timedelta(days=5 + length_index)
-
-
 def get_json(request, service):
     try:
         with urlopen(request, timeout=30) as response:
@@ -95,10 +88,12 @@ def parse_fares(payload, origin, destination, flight_day, preferred):
         arrival = flight.get("arrival_airport", {})
         flight_number = flight.get("flight_number", "").strip()
         number = re.fullmatch(r"([A-Z0-9]{2}) *[0-9]{1,4}[A-Z]?", flight_number)
+        local_time = re.fullmatch(r"(\d{4}-\d\d-\d\d) ([0-2]\d:[0-5]\d)", departure.get("time", ""))
+        airline = " ".join(str(flight.get("airline") or "").split())[:70]
         if (
             departure.get("id") != origin
             or arrival.get("id") != destination
-            or departure.get("time", "").split(" ")[0] != flight_day.isoformat()
+            or not local_time or local_time[1] != flight_day.isoformat() or not airline
             or not number
         ):
             continue
@@ -109,6 +104,8 @@ def parse_fares(payload, origin, destination, flight_day, preferred):
                 minima[category] = {
                     "price": price,
                     "flight": flight_number,
+                    "airline": airline,
+                    "departure_time": local_time[2],
                     "baggage": fare_baggage(offer, flight),
                 }
     return minima
@@ -141,102 +138,172 @@ def fetch_leg(key, flight_day, api_key, *, refresh, preferred=None):
         return {"error": message, "fares": {}}
 
 
-def total(legs, outbound, inbound, category):
-    first = legs.get(outbound, {}).get("fares", {}).get(category)
-    second = legs.get(inbound, {}).get("fares", {}).get(category)
-    return first["price"] + second["price"] if first and second else None
-
-
-def cheapest_route(legs):
-    candidates = []
-    for route_index, (_, outbound, inbound) in enumerate(ROUTES):
-        for category in CLASSES:
-            price = total(legs, outbound, inbound, category)
-            if price is not None:
-                candidates.append((price, route_index))
-    return min(candidates)[1] if candidates else None
-
-
-def google_flights_link(origin, destination, flight_day):
-    search = f"{origin} to {destination} {flight_day} nonstop one way 2 adults economy"
-    return f"https://www.google.com/travel/flights?{urlencode({'q': search, 'curr': 'TWD', 'hl': 'zh-TW'})}"
-
-
-def morning_quote(day, key):
-    departure, returning = plan(day)
-    legs = {
-        leg: fetch_leg(leg, departure if leg.startswith("out_") else returning, key, refresh=False)
-        for leg in LEGS
+def fetch_calendar(leg, category, day, key):
+    origin, destination = LEGS[leg]
+    start = day + timedelta(days=1)
+    # Three extra days keep the rolling window populated between scheduled refreshes.
+    end = day + timedelta(days=93 if leg.startswith("out_") else 103)
+    params = {
+        "engine": "google_flights_calendar", "departure_id": origin,
+        "arrival_id": destination, "date_range_start": str(start), "date_range_end": str(end),
+        "type": 2, "stops": 1, "adults": 2, "travel_class": 1,
+        "currency": "TWD", "gl": "tw", "hl": "en",
+        "include_airlines": ",".join(sorted(AIRLINE_CODES[category])), "api_key": key,
     }
-    return {"day": day.isoformat(), "departure": departure.isoformat(), "return": returning.isoformat(), "legs": legs}
+    try:
+        data = get_json(f"{SERPAPI_URL}?{urlencode(params)}", "SerpApi")
+        if data.get("error") or data.get("search_metadata", {}).get("status") != "Success":
+            raise ServiceError("票價日曆未成功")
+        table = {}
+        for row in data["prices"]:
+            price = row.get("price")
+            d = date.fromisoformat(row["outbound_date"])
+            if start <= d <= end and type(price) is int and price > 0:
+                table[str(d)] = min(price, table.get(str(d), price))
+        return {"day": str(day), "prices": table}
+    except (ServiceError, KeyError, TypeError, AttributeError, ValueError):
+        print(f"{origin}–{destination} {CLASSES[category]}：票價日曆未更新", file=sys.stderr)
+        return None
+
+
+def recent(snapshot, day, age=7):
+    return snapshot and date.fromisoformat(snapshot["day"]) >= day - timedelta(days=age)
+
+
+def calendar_choices(day, calendars, outbound, inbound, category):
+    left = calendars.get(f"{outbound}/{category}")
+    right = calendars.get(f"{inbound}/{category}")
+    if not recent(left, day) or not recent(right, day):
+        return [], 0, 0
+    start, end = day + timedelta(days=1), day + timedelta(days=90)
+    left_days = {d: p for d, p in left["prices"].items() if str(start) <= d <= str(end)}
+    right_days = {d: p for d, p in right["prices"].items()
+                  if str(start + timedelta(days=5)) <= d <= str(end + timedelta(days=10))}
+    matches = []
+    for leaving, first in left_days.items():
+        for stay in range(5, 11):
+            returning = str(date.fromisoformat(leaving) + timedelta(days=stay))
+            if returning in right_days:
+                matches.append((first + right_days[returning], leaving, returning))
+    return sorted(matches), len(left_days), len(right_days)
+
+
+def morning_quote(day, key, previous=None):
+    previous = previous if previous and previous.get("schema") == 2 else {}
+    calendars = {k: v for k, v in previous.get("calendars", {}).items() if recent(v, day)}
+    details = {k: v for k, v in previous.get("details", {}).items() if recent(v, day)}
+    tried = {k: v for k, v in previous.get("tried", {}).items() if recent({"day": v}, day)}
+    # Oldest-attempt-first prevents failing routes from starving the other calendars.
+    series = [(leg, cat) for cat in CLASSES for leg in LEGS]
+    for leg, cat in sorted(series, key=lambda x: tried.get("/".join(x), ""))[:2]:
+        k = f"{leg}/{cat}"
+        tried[k] = str(day)
+        if snapshot := fetch_calendar(leg, cat, day, key):
+            calendars[k] = snapshot
+
+    def collect():
+        return {(index, cat): calendar_choices(day, calendars, outbound, inbound, cat)
+                for index, (_, outbound, inbound) in enumerate(ROUTES) for cat in CLASSES}
+
+    all_choices = collect()
+    attempts = dict(previous.get("detail_attempts", {}))
+    candidate_attempts = {k: v for k, v in previous.get("candidate_attempts", {}).items() if recent({"day": v}, day, 4)}
+    # Check both legs on the best calendar candidate of the least recently checked group.
+    pending = [(index, cat) for (index, cat), (choices, _, _) in all_choices.items() if choices]
+    if pending:
+        index, cat = min(pending, key=lambda g: (attempts.get(f"{g[0]}/{g[1]}", ""),
+                                                  all_choices[g][0][0][0], g))
+        shortlist = all_choices[index, cat][0][:5]
+        _, leaving, returning = min(shortlist, key=lambda c: (
+            f"{index}/{cat}/{c[1]}/{c[2]}" in candidate_attempts, c))
+        candidate_attempts[f"{index}/{cat}/{leaving}/{returning}"] = str(day)
+        _, outbound, inbound = ROUTES[index]
+        attempts[f"{index}/{cat}"] = str(day)
+        for leg, flight_day in ((outbound, leaving), (inbound, returning)):
+            quote = fetch_leg(leg, date.fromisoformat(flight_day), key, refresh=False)
+            if "error" not in quote:
+                details[f"{leg}/{flight_day}"] = {"day": str(day), **quote}
+
+    rows = []
+    for (index, cat), (choices, departures, returns) in all_choices.items():
+        _, outbound, inbound = ROUTES[index]
+        confirmed = []
+        for _, leaving, returning in choices:
+            first = details.get(f"{outbound}/{leaving}", {})
+            second = details.get(f"{inbound}/{returning}", {})
+            a, b = first.get("fares", {}).get(cat), second.get("fares", {}).get(cat)
+            if a and b:
+                confirmed.append((a["price"] + b["price"], leaving, returning,
+                                  min(first["day"], second["day"]), a, b))
+        rows.append({"route": index, "category": cat, "departures": departures, "returns": returns,
+                     "estimate": choices[0] if choices else None,
+                     "confirmed": min(confirmed, key=lambda x: x[:3]) if confirmed else None})
+
+    return {"schema": 2, "day": str(day), "calendars": calendars, "tried": tried,
+            "details": details, "detail_attempts": attempts, "candidate_attempts": candidate_attempts, "rows": rows}
 
 
 def evening_quote(day, key, morning):
-    if not morning or morning["day"] != day.isoformat():
-        return None, None, {}
-    selected = cheapest_route(morning["legs"])
-    fresh = {}
-    if selected is not None:
-        _, outbound, inbound = ROUTES[selected]
-        categories = [
-            category for category in CLASSES
-            if total(morning["legs"], outbound, inbound, category) is not None
-        ]
-        for leg, field in ((outbound, "departure"), (inbound, "return")):
-            preferred = {category: morning["legs"][leg]["fares"][category]["flight"] for category in categories}
-            fresh[leg] = fetch_leg(leg, date.fromisoformat(morning[field]), key, refresh=True, preferred=preferred)
-    return morning, selected, fresh
+    if not morning or morning.get("day") != str(day) or morning.get("schema") != 2:
+        return None, None, None
+    complete = [row for row in morning["rows"] if row["confirmed"]]
+    if not complete:
+        return morning, None, None
+    row = min(complete, key=lambda r: r["confirmed"][0])
+    cat = row["category"]
+    _, leaving, returning, _, a, b = row["confirmed"]
+    _, outbound, inbound = ROUTES[row["route"]]
+    results = [fetch_leg(leg, date.fromisoformat(flight_day), key, refresh=True,
+                         preferred={cat: fare["flight"]})
+               for leg, flight_day, fare in ((outbound, leaving, a), (inbound, returning, b))]
+    x, y = (result["fares"].get(cat) for result in results)
+    if any("error" in result for result in results):
+        return morning, row, "晚上複查失敗，以下保留先前查價"
+    if not (x and y):
+        return morning, row, "晚上未找到原班次的兩段報價，以下保留先前查價"
+    return morning, row, (x["price"] + y["price"], leaving, returning, str(day), x, y)
 
 
 def render(mode, day, morning, selected=None, fresh=None):
     header = f"✈️ 台日機票{'早報' if mode == 'morning' else '晚報'}｜{day}"
-    if morning is None:
+    if not morning:
         return f"{header}\n找不到今天的早報紀錄，今晚沒有複查。"
-    departure, returning = morning["departure"], morning["return"]
-    nights = (date.fromisoformat(returning) - date.fromisoformat(departure)).days
-    lines = [header, f"{departure} 出發／{returning} 回程（停留 {nights} 天）",
-             "兩位成人・經濟艙・直飛。金額為兩張分開買的單程票之兩人含稅合計，行李費以票價明細為準。"]
-    if mode == "evening" and selected is None:
-        lines.append("早報沒有可複查的完整票價，今晚未查價。")
-    references = {leg: index for index, leg in enumerate(LEGS, 1)}
-    used_links = set()
-    for index, (name, outbound, inbound) in enumerate(ROUTES):
-        results = morning["legs"]
-        if mode == "morning":
-            label = "早上查價"
-        elif index == selected and not any(result.get("error") for result in fresh.values()):
-            results, label = fresh, "晚上重新查價"
-        elif index == selected:
-            label = "晚上複查未完成，以下為早報"
-            lines.append("複查問題：" + "、".join(
-                f"{'→'.join(LEGS[leg])} {result['error']}"
-                for leg, result in fresh.items() if "error" in result
-            ))
-        else:
-            label = "早報價格，晚上未重查"
-        lines.append(f"\n{name}｜{label}")
-        for category, title in CLASSES.items():
-            price = total(results, outbound, inbound, category)
-            if price is None:
-                if any("error" in results.get(leg, {}) for leg in (outbound, inbound)):
-                    lines.append(f"{title}｜查詢未完成，無法確認價格")
-                elif index == selected and total(morning["legs"], outbound, inbound, category) is not None:
-                    lines.append(f"{title}｜晚上未再找到早報班次的兩段報價")
-                else:
-                    lines.append(f"{title}｜本次未找到兩段都有報價的組合")
-                continue
-            first = results[outbound]["fares"][category]
-            second = results[inbound]["fares"][category]
-            lines.append(f"{title}｜NT$ {price:,}｜分開購買")
-            lines.append(f"去 {first['flight']}：{first['baggage']}〔{references[outbound]}〕")
-            lines.append(f"回 {second['flight']}：{second['baggage']}〔{references[inbound]}〕")
-            used_links.update((outbound, inbound))
-    if used_links:
-        lines.append("\n查價連結（票價可能變動）")
-        for key, (origin, destination) in LEGS.items():
-            if key in used_links:
-                flight_day = departure if key.startswith("out_") else returning
-                lines.append(f"〔{references[key]}〕{origin}→{destination} {google_flights_link(origin, destination, flight_day)}")
+    lines = [header, f"出發 {day + timedelta(days=1)}～{day + timedelta(days=90)}｜停留 5–10 天",
+             "兩位成人・經濟艙・直飛；去回程分開買，金額為兩人含稅合計。日曆分批更新，未報價日期不算入最低價。"]
+    if mode == "evening":
+        lines.append("晚間只複查最低的已確認組合，其他保留先前查價。" if selected else
+                     "早報沒有已確認的完整來回報價，今晚未複查。")
+    links = {}
+    for row in morning["rows"]:
+        index, cat = row["route"], row["category"]
+        name, outbound, inbound = ROUTES[index]
+        if cat == next(iter(CLASSES)):
+            lines.append(f"\n{name}")
+        departure_count, return_count = row["departures"], row["returns"]
+        lines.append(f"{CLASSES[cat]}｜日曆有價 去 {departure_count}/90 天、回 {return_count}/95 天")
+        estimate, quoted = row["estimate"], row["confirmed"]
+        if row is selected:
+            if isinstance(fresh, str):
+                lines.append(fresh)
+            elif fresh:
+                quoted = fresh
+                lines.append("晚間已複查原班次")
+        if estimate:
+            price, leaving, returning = estimate
+            lines.append(f"日曆最低估價 NT$ {price:,}｜{leaving[5:]}～{returning[5:]}")
+        if not quoted:
+            lines.append("待核實航空公司、起飛時間及實際票價" if estimate else "暫無兩段都有報價的候選")
+            continue
+        price, leaving, returning, checked, first, second = quoted
+        lines.append(f"已核實候選最低 NT$ {price:,}（較早查價日 {checked[5:]}）")
+        for label, leg, flight_day, fare in (("去", outbound, leaving, first), ("回", inbound, returning, second)):
+            ref = links.setdefault((leg, flight_day), len(links) + 1)
+            lines.append(f"{label} {flight_day[5:]} {fare['departure_time']} {fare['airline']} {fare['flight']} 〔{ref}〕")
+    lines.append("\n時刻為各機場當地時間；托運行李與訂位價格以購票頁為準。")
+    for (leg, flight_day), ref in links.items():
+        origin, dest = LEGS[leg]
+        q = urlencode({"q": f"{origin} to {dest} {flight_day} nonstop one way 2 adults", "curr": "TWD"})
+        lines.append(f"〔{ref}〕 https://www.google.com/travel/flights?{q}")
     return "\n".join(lines)
 
 
@@ -328,7 +395,9 @@ def main():
     key = required_secret("SERPAPI_KEY")
     args.directory.mkdir(parents=True, exist_ok=True)
     if args.mode == "morning":
-        morning = morning_quote(args.day, key)
+        prior_path = args.directory / "previous" / "morning.json"
+        previous = json.loads(prior_path.read_text(encoding="utf-8")) if prior_path.is_file() else None
+        morning = morning_quote(args.day, key, previous)
         state.write_text(json.dumps(morning, ensure_ascii=False), encoding="utf-8")
         message = render(args.mode, args.day, morning)
     else:

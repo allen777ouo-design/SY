@@ -73,6 +73,14 @@ jobs:
             morning_run=$(gh api --method GET "$endpoint" -f "name=flight-prices-morning-$day" \
               --jq '[.artifacts[] | select(.expired == false) | .workflow_run.id][0] // empty')
             printf 'morning-run=%s\n' "$morning_run" >> "$GITHUB_OUTPUT"
+          else
+            previous=$(gh api --method GET "$endpoint" --paginate -f per_page=100 \
+              --jq '.artifacts[] | select(.expired == false and (.name | test("^flight-prices-morning-[0-9]{4}-[0-9]{2}-[0-9]{2}$"))) | [.name, .workflow_run.id] | @tsv' \
+              | awk -v today="flight-prices-morning-$day" '$1 < today' | sort -r | sed -n '1p')
+            if [[ -n $previous ]]; then
+              IFS=$'\t' read -r previous_name previous_run <<< "$previous"
+              printf 'previous-name=%s\nprevious-run=%s\n' "$previous_name" "$previous_run" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
       - name: Check required credentials
@@ -95,6 +103,15 @@ jobs:
           name: flight-prices-morning-${{ steps.slot.outputs.day }}
           path: ${{ env.REPORT_DIRECTORY }}
           run-id: ${{ steps.slot.outputs.morning-run }}
+          github-token: ${{ github.token }}
+
+      - name: Restore the latest fare calendars
+        if: steps.slot.outputs.previous-run != ''
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ steps.slot.outputs.previous-name }}
+          path: ${{ env.REPORT_DIRECTORY }}/previous
+          run-id: ${{ steps.slot.outputs.previous-run }}
           github-token: ${{ github.token }}
 
       - name: Prepare quota marker
