@@ -1,0 +1,51 @@
+name: Recheck missing Dec 6 low-cost candidates
+on:
+  push:
+    branches: [dot/airfare-audit-1206]
+    paths: [.github/workflows/airfare-followup.yml]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.run_attempt == '1' && github.event.head_commit.message == 'Verify missing Dec 6 airfare candidates'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - env:
+          SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
+        run: |
+          python3 -B -u - <<'PY'
+          import json
+          from concurrent.futures import ThreadPoolExecutor
+          from datetime import date, datetime
+          from urllib.parse import urlencode
+          import flight_prices as f
+          if datetime.now(f.TAIPEI).date() != date(2026,12,6):
+              raise SystemExit("Expired follow-up")
+          key=f.required_secret("SERPAPI_KEY")
+          q=f.get_json("https://serpapi.com/account.json?"+urlencode({"api_key":key}),"SerpApi account")
+          left=q.get("plan_searches_left")
+          if type(left) is not int or left < 158:
+              raise SystemExit("Limited remaining allowance; no follow-up searches")
+          leads=[("out_kix","2026-12-27","SL"),("in_ngo","2027-01-06","IT"),
+                 ("out_ngo","2026-12-27","MM"),("out_kix","2026-12-28","GK"),
+                 ("in_ngo","2027-01-07","IT,MM"),("out_ngo","2026-12-28","IT,MM")]
+          def check(v):
+              leg,d,codes=v
+              orig,dest=f.LEGS[leg]
+              params=dict(engine="google_flights",departure_id=orig,arrival_id=dest,outbound_date=d,
+                          type=2,stops=1,travel_class=1,adults=2,currency="TWD",hl="en",gl="tw",
+                          include_airlines=codes,api_key=key)
+              try:
+                  payload=f.get_json(f.SERPAPI_URL+"?"+urlencode(params),"SerpApi")
+                  fare=f.parse_fares(payload,orig,dest,date.fromisoformat(d),{}).get("low_cost")
+              except (f.ServiceError,AttributeError,TypeError,ValueError,KeyError):
+                  fare=None
+              return [leg,d,fare]
+          with ThreadPoolExecutor(max_workers=2) as pool:
+              for result in pool.map(check,leads):
+                  print("FOLLOWUP_RESULT",json.dumps(result,ensure_ascii=False),flush=True)
+          PY
