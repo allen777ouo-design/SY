@@ -1,0 +1,77 @@
+name: One-time live LINE Flex preview
+on:
+  push:
+    branches: [dot/flex-live-preview-1206]
+    paths: [.github/workflows/flex-live-preview.yml]
+permissions:
+  contents: read
+concurrency:
+  group: flex-live-preview-2026-12-06
+  cancel-in-progress: false
+jobs:
+  preview:
+    if: github.run_attempt == '1' && github.event.head_commit.message == 'Send the approved Dec 6 two-recipient Flex preview'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check card code with offline tests
+        run: python3 -B -m unittest discover -s tests -v
+      - name: Test one paired calendar refresh and send a clearly labeled preview
+        env:
+          SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+          LINE_USER_ID_2: ${{ secrets.LINE_USER_ID_2 }}
+        run: |
+          python3 -B - <<'PY'
+          import json
+          from datetime import datetime
+          from urllib.error import HTTPError, URLError
+          from urllib.request import Request, urlopen
+          from zoneinfo import ZoneInfo
+          import flight_prices as f
+
+          day = datetime.now(ZoneInfo("Asia/Taipei")).date()
+          if str(day) != "2026-12-06":
+              raise SystemExit("This one-time test expired; no search or delivery attempted.")
+          token, recipients = f.line_credentials()
+          if len(recipients) != 2:
+              raise SystemExit("Exactly two distinct configured recipients are required.")
+          report = f.morning_quote(day, f.required_secret("SERPAPI_KEY"))
+          coverage = {k: len(v["prices"]) for k, v in report["calendars"].items()}
+          rows = [r for r in report["rows"] if r.get("confirmed")]
+          print("Priced calendar days:", json.dumps(coverage), flush=True)
+          print("Confirmed fare groups:", len(rows), "/ 8", flush=True)
+          card = f.render_flex("morning", day, report)
+          if not card or len(card["contents"]["contents"]) != 4:
+              raise SystemExit("Four Flex bubbles required; no fallback text sent.")
+          card["altText"] = "小BO出國｜LINE 小卡測試（部分結果）"
+          for bubble in card["contents"]["contents"]:
+              bubble["header"]["contents"][0]["text"] = "小BO出國｜12/6 測試（部分結果）"
+              bubble["body"]["contents"].insert(1, f.flex_text(
+                  "只測試大阪廉航去回程；未查全四條航線與兩種航空類別，不是完整 90 天最低價。",
+                  size="xs", color="#536579"))
+          validator = Request(
+              "https://api.line.me/v2/bot/message/validate/multicast",
+              json.dumps({"messages": [card]}, ensure_ascii=False).encode("utf-8"),
+              {"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+              method="POST")
+          try:
+              with urlopen(validator, timeout=20) as response:
+                  if response.status != 200:
+                      raise SystemExit(f"Flex validation HTTP {response.status}; not sent.")
+          except HTTPError as error:
+              raise SystemExit(f"Flex validation HTTP {error.code}; not sent.") from None
+          except (URLError, TimeoutError, OSError):
+              raise SystemExit("Flex validation could not connect; not sent.") from None
+          print("LINE validated four Flex cards.", flush=True)
+          for r in rows:
+              total, outbound, inbound, _, a, b = r["confirmed"]
+              print("Verified fare:", r["route"], r["category"], total, outbound,
+                    a["flight"], a["departure_time"], inbound, b["flight"], b["departure_time"], flush=True)
+          f.notify(day, "flex-preview-2026-12-06", "", token, recipients, flex_message=card)
+          print("LINE accepted one Flex carousel addressed to two configured recipients.", flush=True)
+          PY
