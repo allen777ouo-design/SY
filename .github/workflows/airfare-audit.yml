@@ -1,0 +1,203 @@
+name: One-time 90-day airfare audit
+on:
+  push:
+    branches: [dot/airfare-audit-1206]
+    paths: [.github/workflows/airfare-audit.yml]
+permissions:
+  contents: read
+concurrency:
+  group: one-time-airfare-audit-1206
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.run_attempt == '1' && github.event.head_commit.message == 'Run Dec 6 airfare audit for eight groups'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s tests -v
+      - name: Scan 90 dates across eight groups without sending LINE
+        env:
+          SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
+        run: |
+          python3 -B -u - <<'PY'
+          import json
+          import re
+          from concurrent.futures import ThreadPoolExecutor
+          from datetime import date, datetime, timedelta
+          from threading import Lock
+          from urllib.parse import urlencode
+          import flight_prices as f
+
+          day = datetime.now(f.TAIPEI).date()
+          if day != date(2026, 12, 6):
+              raise SystemExit("One-time Dec 6 search expired.")
+          key = f.required_secret("SERPAPI_KEY")
+          acct = f.get_json("https://serpapi.com/account.json?" + urlencode({"api_key":key}), "SerpApi account")
+          left = acct.get("plan_searches_left")
+          current_hour = acct.get("last_hour_searches")
+          max_hour = acct.get("account_rate_limit_per_hour")
+          if type(left) is not int:
+              raise SystemExit("Monthly allowance unavailable; no live searches made.")
+          max_requests = min(76, max(0, left - 152))
+          if type(max_hour) is int and type(current_hour) is int and max_hour > 0:
+              max_requests = min(max_requests, max(0,max_hour-current_hour-2))
+          print("AUDIT_BUDGET", max_requests)
+          if max_requests < 8:
+              raise SystemExit("Not enough remaining allowance to start the eight calendars.")
+          lock = Lock()
+          used = 0
+          halted = False
+
+          def query(**params):
+              global used, halted
+              with lock:
+                  if halted or used >= max_requests:
+                      return {}
+                  used += 1
+              params.update(adults=2, stops=1, travel_class=1, currency="TWD", hl="en", gl="tw", api_key=key)
+              try:
+                  data = f.get_json(f.SERPAPI_URL + "?" + urlencode(params), "SerpApi")
+                  if data.get("error") or data.get("search_metadata",{}).get("status") != "Success":
+                      return {}
+                  return data
+              except f.ServiceError as e:
+                  if any(str(e).endswith(f"HTTP {code}") for code in (401,403,429)):
+                      with lock:
+                          halted = True
+                      print("SEARCH_STOP", str(e))
+                  return {}
+
+          def calendar(leg, cat, start, end, stay=None):
+              orig,dest = f.LEGS[leg]
+              p = dict(engine="google_flights_calendar",departure_id=orig,arrival_id=dest,
+                       date_range_start=str(start),date_range_end=str(end),type=1 if stay else 2,
+                       include_airlines=",".join(sorted(f.AIRLINE_CODES[cat])))
+              if stay:
+                  p["round_trip_days"] = stay
+              result = {}
+              for row in query(**p).get("prices",[]):
+                  if not isinstance(row,dict):
+                      continue
+                  d = row.get("outbound_date","")
+                  price = row.get("price")
+                  if not isinstance(d,str) or not str(start)<=d<=str(end) or type(price) is not int or price<=0:
+                      continue
+                  if stay:
+                      try:
+                          expected = str(date.fromisoformat(d)+timedelta(days=stay))
+                      except ValueError:
+                          continue
+                      if row.get("return_date") not in (None, expected):
+                          continue
+                  result[d]=min(result.get(d,price),price)
+              return result
+
+          lo = day + timedelta(days=1)
+          hi = day + timedelta(days=90)
+          def one_series(item):
+              leg,cat=item
+              end = hi if leg.startswith("out_") else hi+timedelta(days=10)
+              start = lo if leg.startswith("out_") else lo+timedelta(days=5)
+              daily = calendar(leg,cat,start,end)
+              if len(daily)<(end-start).days+1:
+                  mid=start+(end-start)//2
+                  for a,b in [(start,mid),(mid+timedelta(days=1),end)]:
+                      if sum(str(a)<=d<=str(b) for d in daily)<(b-a).days+1:
+                          for d,p in calendar(leg,cat,a,b).items():
+                              daily[d]=min(p,daily.get(d,p))
+              print("COVER",leg,cat,len(daily),(end-start).days+1)
+              return f"{leg}/{cat}",{"day":str(day),"prices":daily}
+
+          groups=[(i,cat) for i in range(4) for cat in f.CLASSES]
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              cal=dict(pool.map(one_series,[(leg,cat) for cat in f.CLASSES for leg in f.LEGS]))
+          choices={g:f.calendar_choices(day,cal,f.ROUTES[g[0]][1],f.ROUTES[g[0]][2],g[1])[0] for g in groups}
+          prices={}
+          def single(leg,d,cat):
+              k=leg,d
+              if k not in prices:
+                  orig,dest=f.LEGS[leg]
+                  data=query(engine="google_flights",departure_id=orig,arrival_id=dest,outbound_date=d,type=2)
+                  prices[k]=f.parse_fares(data,orig,dest,date.fromisoformat(d),{}) if data else {}
+              return prices[k].get(cat)
+
+          def split_quote(g,index):
+              i,cat=g
+              if len(choices[g])<=index:return None
+              estimate,a,b=choices[g][index]
+              _,out,ret=f.ROUTES[i]
+              x,y=single(out,a,cat),single(ret,b,cat)
+              if not x or not y:return None
+              return {"price":x["price"]+y["price"],"out":a,"back":b,"legs":[x,y],"mode":"split","estimate":estimate}
+
+          verified={g:[] for g in groups}
+          for g in groups:
+              try:
+                  if quote:=split_quote(g,0): verified[g].append(quote)
+              except (f.ServiceError,ValueError,TypeError,AttributeError,KeyError): pass
+
+          def rt_series(item):
+              i,cat,stay=item
+              rows=calendar(f.ROUTES[i][1],cat,lo,hi,stay)
+              return (i,cat), stay, rows
+
+          # Use six trip lengths on normal round trips; open jaws are date-specific only.
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              rt=list(pool.map(rt_series,[(i,cat,stay) for i,cat in groups if i<2 for stay in range(5,11)]))
+
+          def offers(data,leg,d,cat):
+              orig,dest=f.LEGS[leg]
+              for item in [*(data.get("best_flights") or []),*(data.get("other_flights") or [])]:
+                  parsed=f.parse_fares({"search_metadata":{"status":"Success"},"best_flights":[item]},
+                                      orig,dest,date.fromisoformat(d),{}).get(cat)
+                  if parsed:
+                      yield item,parsed
+
+          def joined(g,a,b):
+              i,cat=g
+              _,out,ret=f.ROUTES[i]
+              x,y=f.LEGS[out]
+              x2,y2=f.LEGS[ret]
+              p=dict(engine="google_flights", include_airlines=",".join(sorted(f.AIRLINE_CODES[cat])))
+              if i<2:p.update(type=1,departure_id=x,arrival_id=y,outbound_date=a,return_date=b)
+              else:p.update(type=3,multi_city_json=json.dumps([
+                  {"departure_id":x,"arrival_id":y,"date":a,"stops":1},
+                  {"departure_id":x2,"arrival_id":y2,"date":b,"stops":1}]))
+              data=query(**p)
+              top=[(fare["price"],item["departure_token"],fare)
+                   for item,fare in offers(data,out,a,cat) if item.get("departure_token")]
+              if not top:return None
+              _,token,first=min(top,key=lambda t:t[0])
+              back=list(offers(query(**p,departure_token=token),ret,b,cat))
+              back=[(item,leg) for item,leg in back if item.get("type") in ("Round trip","Multi-city") and not item.get("separate_tickets")]
+              if not back:return None
+              item,last=min(back,key=lambda x:x[1]["price"])
+              return {"price":last["price"],"out":a,"back":b,"legs":[first,last],"mode":"one_itinerary"}
+
+          rt_summary={}
+          for g in groups:
+              matrix=[(p,d,str(date.fromisoformat(d)+timedelta(days=stay)))
+                      for key_,stay,rows in rt if key_==g for d,p in rows.items()]
+              rt_summary[g] = (len(matrix), min(matrix) if matrix else None)
+              eligible=rt_summary[g][1] or (choices[g][0] if choices[g] else None)
+              if eligible:
+                  try:
+                      quote=joined(g,eligible[1],eligible[2])
+                      if quote: verified[g].append(quote)
+                  except (f.ServiceError,ValueError,TypeError,AttributeError,KeyError):pass
+              if not verified[g] or (choices[g] and min(q["price"] for q in verified[g])>choices[g][0][0]+1):
+                  try:
+                      if quote:=split_quote(g,1): verified[g].append(quote)
+                  except (f.ServiceError,ValueError,TypeError,AttributeError,KeyError):pass
+              i,cat=g
+              name,out,ret=f.ROUTES[i]
+              print("AUDIT_RESULT",json.dumps(dict(route=name,category=f.CLASSES[cat],
+                  coverage=[len(cal[f"{out}/{cat}"]["prices"]),len(cal[f"{ret}/{cat}"]["prices"])],
+                  split_pairs=len(choices[g]),split_min=choices[g][0] if choices[g] else None,
+                  rt_dates=rt_summary[g][0],rt_min=rt_summary[g][1],
+                  best=min(verified[g],key=lambda q:q["price"]) if verified[g] else None),ensure_ascii=False))
+          print("AUDIT_CALLS",used)
+          PY
